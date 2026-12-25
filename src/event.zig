@@ -51,7 +51,7 @@ pub const Timer = struct {
     fd: std.posix.fd_t,
 
     pub fn init() !Timer {
-        const rc = std.os.linux.timerfd_create(.REALTIME, .{ .CLOEXEC = true });
+        const rc = std.os.linux.timerfd_create(.REALTIME, .{ .CLOEXEC = true, .NONBLOCK = true });
         switch (std.os.linux.errno(rc)) {
             .SUCCESS => return .{ .fd = @intCast(rc) },
             else => return error.TimerfdFailed,
@@ -63,7 +63,9 @@ pub const Timer = struct {
             .it_interval = .{ .sec = 0, .nsec = 0 },
             .it_value = .{ .sec = @intCast(@max(deadline_secs, 0)), .nsec = 0 },
         };
-        const rc = std.os.linux.timerfd_settime(self.fd, .{ .ABSTIME = true }, &spec, null);
+        // CANCEL_ON_SET makes NTP steps, `date -s` and short suspends wake
+        // poll() immediately: read() reports ECANCELED, swallowed by `drain`.
+        const rc = std.os.linux.timerfd_settime(self.fd, .{ .ABSTIME = true, .CANCEL_ON_SET = true }, &spec, null);
         switch (std.os.linux.errno(rc)) {
             .SUCCESS => {},
             else => return error.TimerfdFailed,
@@ -97,39 +99,36 @@ const native_endian = builtin.cpu.arch.endian();
 pub const watch_mask = std.os.linux.IN.CREATE | std.os.linux.IN.DELETE |
     std.os.linux.IN.MOVED_TO | std.os.linux.IN.MOVED_FROM | std.os.linux.IN.ATTRIB;
 
+/// `/etc` also needs `CLOSE_WRITE` for a non-atomic `cp` overwrite of
+/// `/etc/localtime`. `/dev` must not use this mask: rksync's own writes to
+/// `/dev/hidraw*` would self-trigger the hotplug debounce.
+pub const etc_watch_mask = watch_mask | std.os.linux.IN.CLOSE_WRITE;
+
 pub const Inotify = struct {
     fd: std.posix.fd_t,
 
-    pub fn init(path: [:0]const u8) !Inotify {
+    pub fn init() !Inotify {
         const rc = std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK);
         const fd: std.posix.fd_t = switch (std.os.linux.errno(rc)) {
             .SUCCESS => @intCast(rc),
             else => return error.InotifyFailed,
         };
-        const wd = std.os.linux.inotify_add_watch(fd, path, watch_mask);
-        switch (std.os.linux.errno(wd)) {
-            .SUCCESS => {},
-            .ACCES => {
-                _ = std.os.linux.close(fd);
-                return error.PermissionDenied;
-            },
-            else => {
-                _ = std.os.linux.close(fd);
-                return error.InotifyFailed;
-            },
-        }
         return .{ .fd = fd };
     }
 
-    /// Add a second watch (for example `/etc` for `/etc/localtime`) to the same
-    /// fd. The caller identifies the source by the event name.
-    pub fn addWatch(self: Inotify, path: [:0]const u8) !void {
-        const wd = std.os.linux.inotify_add_watch(self.fd, path, watch_mask);
+    /// Adds a watch and returns its descriptor; callers dispatch events by
+    /// comparing `Event.wd` against the descriptors they asked for.
+    pub fn addWatchWithMask(self: Inotify, path: [:0]const u8, mask: u32) !i32 {
+        const wd = std.os.linux.inotify_add_watch(self.fd, path, mask);
         switch (std.os.linux.errno(wd)) {
-            .SUCCESS => {},
+            .SUCCESS => return @intCast(wd),
             .ACCES => return error.PermissionDenied,
             else => return error.InotifyFailed,
         }
+    }
+
+    pub fn addWatch(self: Inotify, path: [:0]const u8) !i32 {
+        return self.addWatchWithMask(path, watch_mask);
     }
 
     /// Drains queued events into `out`. The kernel is the producer and will
@@ -154,7 +153,20 @@ const FdReader = struct {
     fd: std.posix.fd_t,
 
     fn read(self: FdReader, buf: []u8) !usize {
-        return std.posix.read(self.fd, buf);
+        if (buf.len == 0) return 0;
+        while (true) {
+            const rc = std.os.linux.read(self.fd, buf.ptr, buf.len);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return rc,
+                .INTR => continue,
+                // Queue drained, or the remaining buffer tail is smaller than
+                // the next queued inotify_event (up to 272 bytes). `posix.read`
+                // maps EINVAL to `unreachable`; return nothing and let the
+                // level-triggered fd wake the next poll instead.
+                .AGAIN, .INVAL => return 0,
+                else => return error.InotifyReadFailed,
+            }
+        }
     }
 };
 
@@ -273,8 +285,11 @@ test "inotify overflow is reported, not turned into a fake event" {
 const ChunkReader = struct {
     chunks: []const []const u8,
     index: usize = 0,
+    /// When set, reads at or after this index fail as EINVAL does.
+    error_after: ?usize = null,
 
     fn read(self: *ChunkReader, buf: []u8) !usize {
+        if (self.error_after) |limit| if (self.index >= limit) return error.BufferTooSmall;
         if (self.index >= self.chunks.len) return 0;
         const chunk = self.chunks[self.index];
         std.debug.assert(chunk.len <= buf.len);
@@ -331,4 +346,67 @@ test "inotify drain stops when the buffer is full" {
 
     try std.testing.expectEqual(@as(usize, 1), drained.events.len);
     try std.testing.expectEqualStrings("hidraw2", drained.events[0].name);
+}
+
+test "inotify drain keeps parsed events when a later read fails with EINVAL" {
+    var data: [128]u8 = @splat(0);
+    const first_end = writeEvent(&data, 0, "hidraw2");
+    const total = writeEvent(&data, first_end, "localtime");
+
+    // The first read yields one event; the remaining buffer is too small for
+    // the next one, so the kernel returns EINVAL instead of consuming it.
+    const chunks = [_][]const u8{ data[0..first_end], data[first_end..total] };
+    var reader: ChunkReader = .{ .chunks = &chunks, .error_after = 1 };
+
+    var buf: [128]u8 = undefined;
+    var out: [4]Event = undefined;
+    const drained = drainFrom(&reader, &buf, &out);
+
+    try std.testing.expectEqual(@as(usize, 1), drained.events.len);
+    try std.testing.expect(!drained.overflow);
+    try std.testing.expectEqualStrings("hidraw2", drained.events[0].name);
+}
+
+test "real inotify drain handles kernel EINVAL on a short buffer tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const alloc = std.testing.allocator;
+    const cwd = try std.process.currentPathAlloc(std.testing.io, alloc);
+    defer alloc.free(cwd);
+    const dir_path = try std.fs.path.joinZ(alloc, &.{ cwd, ".zig-cache/tmp", &tmp.sub_path });
+    defer alloc.free(dir_path);
+
+    const ino = try Inotify.init();
+    defer ino.deinit();
+    const wd = try ino.addWatchWithMask(dir_path, std.os.linux.IN.CREATE);
+
+    // Create two files so two 32-byte inotify events are queued (16-byte header
+    // + 16-byte padded name). A 40-byte buffer fits the first event and leaves
+    // an 8-byte tail, causing the kernel to return EINVAL on the second read.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b", .data = "" });
+
+    var small_buf: [40]u8 = undefined;
+    var out1: [4]Event = undefined;
+    const first = ino.drain(&small_buf, &out1);
+    try std.testing.expectEqual(@as(usize, 1), first.events.len);
+    try std.testing.expect(!first.overflow);
+    try std.testing.expectEqual(wd, first.events[0].wd);
+    try std.testing.expectEqualStrings("a", first.events[0].name);
+
+    // The second event stayed queued and arrives on the next drain.
+    var big_buf: [128]u8 = undefined;
+    var out2: [4]Event = undefined;
+    const second = ino.drain(&big_buf, &out2);
+    try std.testing.expectEqual(@as(usize, 1), second.events.len);
+    try std.testing.expect(!second.overflow);
+    try std.testing.expectEqual(wd, second.events[0].wd);
+    try std.testing.expectEqualStrings("b", second.events[0].name);
+}
+
+test "etc watch mask catches close-write; dev mask does not" {
+    try std.testing.expect((etc_watch_mask & std.os.linux.IN.CLOSE_WRITE) != 0);
+    try std.testing.expect((watch_mask & std.os.linux.IN.CLOSE_WRITE) == 0);
+    try std.testing.expect((etc_watch_mask & watch_mask) == watch_mask);
 }

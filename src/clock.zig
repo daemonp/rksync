@@ -76,7 +76,6 @@ fn warnTz(ctx: *util.Ctx, comptime fmt: []const u8, args: anytype) void {
     tz_warned = true;
     last_tz_warn_ms = ms;
     ctx.warn(fmt, args) catch {};
-    ctx.err.flush() catch {};
 }
 
 /// Per glibc/POSIX, a leading `:` (and an absolute path) means the TZ value

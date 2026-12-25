@@ -692,8 +692,8 @@ One `poll(2)` over:
 
 | fd | source | reaction |
 |---|---|---|
-| `timerfd` (`CLOCK_REALTIME`, `TFD_TIMER_ABSTIME\|TFD_CLOEXEC`) | safety-net tick, next DST transition, debounce deadlines | push |
-| `inotify` on `/dev` and `/etc` (`IN_CREATE\|IN_DELETE\|IN_MOVED_TO\|IN_MOVED_FROM\|IN_ATTRIB`, `IN_CLOEXEC\|IN_NONBLOCK`) | a `hidraw*` node appeared/vanished/changed, or `/etc/localtime` was replaced | debounce, then push |
+| `timerfd` (`CLOCK_REALTIME`, `TFD_TIMER_ABSTIME\|TFD_TIMER_CANCEL_ON_SET`, `TFD_CLOEXEC\|TFD_NONBLOCK`) | safety-net tick, next DST transition, wall-clock steps/resume, debounce deadlines | push |
+| `inotify` on `/dev` (`IN_CREATE\|IN_DELETE\|IN_MOVED_TO\|IN_MOVED_FROM\|IN_ATTRIB`) and `/etc` (also `IN_CLOSE_WRITE`), `IN_CLOEXEC\|IN_NONBLOCK` | a `hidraw*` node appeared/vanished/changed, or `/etc/localtime` was replaced/overwritten | debounce, then push |
 | `pactl subscribe` stdout pipe | a line naming a **sink** or the **server** | debounce, then push |
 | — (no fd) | realtime−monotonic jump detection on every wake | push immediately |
 
@@ -897,8 +897,8 @@ std.posix.poll(&fds, timeout_ms)
 std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN }
 std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK)
 std.os.linux.inotify_add_watch(fd, path_z, mask)
-std.os.linux.timerfd_create(.REALTIME, .{ .CLOEXEC = true })
-std.os.linux.timerfd_settime(fd, .{ .ABSTIME = true }, &.spec, null)
+std.os.linux.timerfd_create(.REALTIME, .{ .CLOEXEC = true, .NONBLOCK = true })
+std.os.linux.timerfd_settime(fd, .{ .ABSTIME = true, .CANCEL_ON_SET = true }, &.spec, null)
 std.os.linux.timespec{ .sec = s, .nsec = ns }
 std.posix.read(fd, buf)
 ```

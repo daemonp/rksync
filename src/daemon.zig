@@ -39,14 +39,12 @@ const POLL_ERROR_BACKOFF_MS: i64 = 250;
 /// delayed warning is a lost warning.
 fn note(ctx: *util.Ctx, comptime fmt: []const u8, args: anytype) void {
     ctx.warn(fmt, args) catch {};
-    ctx.err.flush() catch {};
 }
 
 /// `note`, but only when `--verbose` is set.
 fn trace(ctx: *util.Ctx, comptime fmt: []const u8, args: anytype) void {
     if (!ctx.verbose) return;
     ctx.debug(fmt, args) catch {};
-    ctx.err.flush() catch {};
 }
 
 fn nowMs(ctx: *util.Ctx) i64 {
@@ -95,14 +93,25 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
 
-    const ino: ?event.Inotify = event.Inotify.init("/dev") catch |e| blk: {
-        note(ctx, "cannot watch /dev ({s}); keyboard hotplug will be missed", .{@errorName(e)});
+    const ino: ?event.Inotify = event.Inotify.init() catch |e| blk: {
+        note(ctx, "cannot initialize inotify ({s}); hotplug and timezone changes will wait for the next tick", .{@errorName(e)});
         break :blk null;
     };
     defer if (ino) |w| w.deinit();
+
+    // Events are dispatched by watch descriptor: `/dev` and `/etc` use
+    // different masks, and the same name (for example "localtime") could in
+    // principle be reported from either directory.
+    var dev_wd: ?i32 = null;
+    var etc_wd: ?i32 = null;
     if (ino) |w| {
-        w.addWatch("/etc") catch |e| {
+        dev_wd = w.addWatch("/dev") catch |e| blk: {
+            note(ctx, "cannot watch /dev ({s}); keyboard hotplug will be missed", .{@errorName(e)});
+            break :blk null;
+        };
+        etc_wd = w.addWatchWithMask("/etc", event.etc_watch_mask) catch |e| blk: {
             note(ctx, "cannot watch /etc ({s}); timezone changes will wait for the next tick", .{@errorName(e)});
+            break :blk null;
         };
     }
 
@@ -113,6 +122,7 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
     var volume_debounce: event.Debounce = .{ .window_ms = 250 };
     var device_debounce: event.Debounce = .{ .window_ms = 150 };
     var tz_debounce: event.Debounce = .{ .window_ms = 150 };
+    var catch_up_debounce: event.Debounce = .{ .window_ms = 250 };
 
     // Seed the rate limits so the first "no device" is reported immediately,
     // and without an overflow when subtracting from `minInt`. They are
@@ -138,9 +148,16 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
 
     while (true) {
         // A `pactl subscribe` that ended (or never started) is retried, so
-        // volume events resume without restarting the daemon.
+        // volume events resume without restarting the daemon. If it reconnects
+        // after a failed startup push, schedule a short debounced catch-up sync
+        // instead of waiting for the 300 s tick; an immediate `Connection
+        // refused` EOF cancels it in `drop_sub` so a dead audio server never
+        // turns the 10 s retry into a 10 s sync storm.
         if (sub == null and nowMs(ctx) >= sub_retry_ms) {
             sub = startSubscriber(ctx);
+            if (sub != null and last_sent_volume == null) {
+                catch_up_debounce.note(nowMs(ctx));
+            }
             sub_retry_ms = nowMs(ctx) + SUBSCRIBER_RETRY_MS;
         }
 
@@ -166,7 +183,7 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
         const tick_ms: i64 = @max(next_tick - now_secs, 0) * 1000;
         const dst_ms: i64 = dstRemainingMs(next_dst, now_secs);
         var debounce_ms: i64 = -1;
-        for ([_]*event.Debounce{ &volume_debounce, &device_debounce, &tz_debounce }) |d| {
+        for ([_]*event.Debounce{ &volume_debounce, &device_debounce, &tz_debounce, &catch_up_debounce }) |d| {
             if (d.timeoutMs(now_ms)) |ms| debounce_ms = if (debounce_ms < 0) ms else @min(debounce_ms, ms);
         }
 
@@ -209,13 +226,18 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
                     tz_debounce.note(nowMs(ctx));
                 }
                 for (drained.events) |ev| {
-                    if (event.isHidrawName(ev.name)) {
-                        device_debounce.note(nowMs(ctx));
-                    } else if (std.mem.eql(u8, ev.name, "localtime")) {
-                        // `timedatectl set-timezone` and travelling both
-                        // replace /etc/localtime without moving the realtime
-                        // clock, so the jump detector cannot see them.
-                        tz_debounce.note(nowMs(ctx));
+                    if (dev_wd) |wd| {
+                        if (ev.wd == wd and event.isHidrawName(ev.name)) {
+                            device_debounce.note(nowMs(ctx));
+                        }
+                    }
+                    if (etc_wd) |wd| {
+                        if (ev.wd == wd and std.mem.eql(u8, ev.name, "localtime")) {
+                            // `timedatectl set-timezone` and travelling both
+                            // replace /etc/localtime without moving the realtime
+                            // clock, so the jump detector cannot see them.
+                            tz_debounce.note(nowMs(ctx));
+                        }
                     }
                 }
             }
@@ -235,6 +257,7 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
         if (drop_sub) {
             if (sub) |*s| s.deinit(ctx.io);
             sub = null;
+            catch_up_debounce.clear();
             sub_retry_ms = nowMs(ctx) + SUBSCRIBER_RETRY_MS;
             trace(ctx, "pactl subscribe ended; will retry", .{});
         }
@@ -254,11 +277,12 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
         const volume_due = volume_debounce.due(check_ms);
         const device_due = device_debounce.due(check_ms);
         const tz_due = tz_debounce.due(check_ms);
+        const catch_up_due = catch_up_debounce.due(check_ms);
         const tick_due = check_secs >= next_tick;
         const dst_due = next_dst > 0 and check_secs >= next_dst;
 
         if (volume_due) fired = true;
-        if (device_due or tz_due or tick_due or dst_due) {
+        if (device_due or tz_due or catch_up_due or tick_due or dst_due) {
             fired = true;
             force = true;
         }
@@ -270,7 +294,10 @@ pub fn run(ctx: *util.Ctx, opts: cli.DaemonOpts) !void {
             // happens once, in the attempt, to make that comparison).
             const skip = sync.skipUnchanged(force, volume_due, last_sent_volume);
             const wrote = attempt(ctx, &scratch, opts, &last_no_device, &last_perm, &last_error, &last_volume, skip);
-            if (wrote) last_sent_volume = if (last_volume) |c| c.value else null;
+            if (wrote) {
+                last_sent_volume = if (last_volume) |c| c.value else null;
+                catch_up_debounce.clear();
+            }
 
             // A skipped volume-only event must not postpone the safety tick:
             // no clock was written, and a steady stream of stream
@@ -363,6 +390,9 @@ const Subscriber = struct {
     /// incomplete tail here instead of testing each read as a whole.
     line: [4096]u8 = undefined,
     line_len: usize = 0,
+    /// True after a line exceeded `line.len`: ignore everything up to its
+    /// newline rather than parsing the tail as a new line.
+    discarding: bool = false,
 
     fn deinit(self: *Subscriber, io: std.Io) void {
         self.child.kill(io);
@@ -394,18 +424,23 @@ const Subscriber = struct {
         var relevant = false;
         for (buf[0..n]) |c| {
             if (c == '\n') {
-                if (self.line_len > 0) {
+                if (!self.discarding and self.line_len > 0) {
                     const line = std.mem.trim(u8, self.line[0..self.line_len], " \r");
                     trace(ctx, "audio event: {s}", .{line[0..@min(line.len, 200)]});
                     if (relevantLine(line)) relevant = true;
                 }
                 self.line_len = 0;
+                self.discarding = false;
+            } else if (self.discarding) {
+                // Still inside an overlong line; wait for its newline.
             } else if (self.line_len < self.line.len) {
                 self.line[self.line_len] = c;
                 self.line_len += 1;
             } else {
-                // A pathological line: drop it rather than grow without limit.
+                // A pathological line: drop it rather than grow without limit,
+                // including the rest of its bytes until the newline.
                 self.line_len = 0;
+                self.discarding = true;
             }
         }
         return if (relevant) .relevant else .irrelevant;
@@ -413,8 +448,13 @@ const Subscriber = struct {
 };
 
 fn startSubscriber(ctx: *util.Ctx) ?Subscriber {
+    var env = util.cLocaleEnv(ctx, ctx.gpa orelse ctx.alloc) catch null;
+    defer if (env) |*m| m.deinit();
+    const env_ptr: ?*const std.process.Environ.Map = if (env) |*m| m else null;
+
     var child = std.process.spawn(ctx.io, .{
         .argv = &.{ "pactl", "subscribe" },
+        .environ_map = env_ptr,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -486,6 +526,40 @@ test "subscriber ignores sink-input events and handles a line split across reads
     try writer.writeStreamingAll(std.testing.io, "Event 'change' on sink #61\n");
     try std.testing.expectEqual(Subscriber.Read.relevant, sub.readOnce(&ctx));
     try writer.writeStreamingAll(std.testing.io, "Event 'change' on server\n");
+    try std.testing.expectEqual(Subscriber.Read.relevant, sub.readOnce(&ctx));
+}
+
+test "subscriber discards an overlong line through its newline" {
+    var fds: [2]std.posix.fd_t = undefined;
+    const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    defer {
+        _ = std.os.linux.close(fds[0]);
+        _ = std.os.linux.close(fds[1]);
+    }
+
+    var sub: Subscriber = .{ .child = undefined, .fd = fds[0] };
+    const writer = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var out_w: std.Io.Writer = .fixed(&out_buf);
+    var err_w: std.Io.Writer = .fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
+
+    // Fill the line buffer exactly; the next fragment must be discarded even
+    // though it happens to contain a real sink event string.
+    const junk: [4096]u8 = @splat('x');
+    try writer.writeStreamingAll(std.testing.io, &junk);
+    try std.testing.expectEqual(Subscriber.Read.irrelevant, sub.readOnce(&ctx));
+    try std.testing.expectEqual(Subscriber.Read.irrelevant, sub.readOnce(&ctx));
+
+    try writer.writeStreamingAll(std.testing.io, "on sink #61\n");
+    try std.testing.expectEqual(Subscriber.Read.irrelevant, sub.readOnce(&ctx));
+    try std.testing.expect(!sub.discarding);
+
+    // A complete line after the discarded one is parsed normally.
+    try writer.writeStreamingAll(std.testing.io, "Event 'change' on sink #61\n");
     try std.testing.expectEqual(Subscriber.Read.relevant, sub.readOnce(&ctx));
 }
 

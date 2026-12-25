@@ -59,7 +59,10 @@ fn readReport(file: std.Io.File, buf: []u8) !usize {
 /// stops the drain (the subsequent ack wait has its own deadline).
 pub fn drainAcks(file: std.Io.File) void {
     var buf: [protocol.DONGLE_PACKET_LEN]u8 = undefined;
-    while (true) {
+    // Linux's HIDRAW_BUFFER_SIZE is 64 reports. Cap the drain so a shared
+    // interface that keeps streaming reports cannot spin here forever and
+    // starve the following writeReport.
+    for (0..64) |_| {
         var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN }};
         const ready = std.posix.poll(&fds, 0) catch return;
         if (ready == 0) return;
@@ -288,4 +291,29 @@ test "drainAcks discards a stale acknowledgement before the next write" {
 
     try writer.writeStreamingAll(std.testing.io, &.{ 0x13, 0x0B, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
     try waitAck(&ctx, reader, 0x0B, 500);
+}
+
+test "drainAcks is bounded on a continuously readable interface" {
+    const fds = try testPipe();
+    defer {
+        _ = std.os.linux.close(fds[0]);
+        _ = std.os.linux.close(fds[1]);
+    }
+    const writer = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    const reader = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+
+    // Queue more reports than the 64-iteration cap. 100 * 20 = 2000 bytes fits
+    // comfortably in a pipe.
+    var stale: [20]u8 = @splat(0);
+    stale[0] = 0x13;
+    stale[1] = 0x0A;
+    for (0..100) |_| try writer.writeStreamingAll(std.testing.io, &stale);
+
+    drainAcks(reader);
+
+    // Exactly 64 reports were discarded; the remaining 36 are still queued.
+    var remaining: [4096]u8 = undefined;
+    const left = std.os.linux.read(fds[0], &remaining, remaining.len);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(left));
+    try std.testing.expectEqual(@as(usize, (100 - 64) * 20), left);
 }

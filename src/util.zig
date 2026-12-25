@@ -1,7 +1,5 @@
 const std = @import("std");
 
-pub const AppError = error{ Usage, PermissionDenied, GeneralFailure, NoDevice, NoClockChannel, UnknownPid, DongleUnsupported, VolumeUnknown, Reported, ChildFailed };
-
 pub const Ctx = struct {
     io: std.Io,
     /// Scratch allocator for the current command or daemon attempt. The daemon
@@ -66,14 +64,6 @@ pub fn alreadyReported(err: anyerror) bool {
         error.Usage, error.PermissionDenied, error.NoDevice, error.NoClockChannel, error.UnknownPid, error.DongleUnsupported, error.VolumeUnknown, error.Reported => true,
         else => false,
     };
-}
-
-/// `--device` accepts either an absolute path or a bare `hidrawN` name. The
-/// latter is rooted at `/dev`, so it never reaches `openFileAbsolute` (which
-/// asserts on relative paths).
-pub fn devicePath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
-    return std.fs.path.join(alloc, &.{ "/dev", std.fs.path.basename(path) });
 }
 
 /// Absolute path of the running executable, copied into `buf`.
@@ -166,10 +156,6 @@ pub fn findOnPath(ctx: *Ctx, name: []const u8) ?[]u8 {
     return null;
 }
 
-pub fn home(ctx: *Ctx) ![]const u8 {
-    return ctx.getenv("HOME") orelse error.GeneralFailure;
-}
-
 fn testCtx(out: *std.Io.Writer, err: *std.Io.Writer, alloc: std.mem.Allocator) Ctx {
     return .{ .io = std.testing.io, .alloc = alloc, .out = out, .err = err };
 }
@@ -192,22 +178,7 @@ test "alreadyReported suppresses only errors whose message was printed" {
     try std.testing.expect(!alreadyReported(error.OutOfMemory));
 }
 
-test "devicePath roots a bare name at /dev and keeps an absolute path" {
-    const a = std.testing.allocator;
-    const bare = try devicePath(a, "hidraw4");
-    defer a.free(bare);
-    try std.testing.expectEqualStrings("/dev/hidraw4", bare);
-
-    const abs = try devicePath(a, "/dev/hidraw9");
-    defer a.free(abs);
-    try std.testing.expectEqualStrings("/dev/hidraw9", abs);
-
-    const rel = try devicePath(a, "some/dir/hidraw7");
-    defer a.free(rel);
-    try std.testing.expectEqualStrings("/dev/hidraw7", rel);
-}
-
-test "getenv and home are null-safe without an environment" {
+test "getenv is null-safe without an environment" {
     var out_buf: [64]u8 = undefined;
     var err_buf: [64]u8 = undefined;
     var out_w = std.Io.Writer.fixed(&out_buf);
@@ -215,7 +186,6 @@ test "getenv and home are null-safe without an environment" {
     var ctx = testCtx(&out_w, &err_w, std.testing.allocator);
 
     try std.testing.expect(ctx.getenv("PATH") == null);
-    try std.testing.expectError(error.GeneralFailure, home(&ctx));
 }
 
 test "warn and debug prefix output; debug is gated by verbose" {

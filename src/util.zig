@@ -94,10 +94,24 @@ pub fn runCapture(ctx: *Ctx, argv: []const []const u8) !RunResult {
     return runCaptureTimeout(ctx, argv, 3000);
 }
 
+/// As `runCapture`, with an explicit environment (or `null` to inherit).
+pub fn runCaptureEnv(ctx: *Ctx, argv: []const []const u8, env: ?*const std.process.Environ.Map) !RunResult {
+    return runCaptureTimeoutEnv(ctx, argv, 3000, env);
+}
+
 /// As `runCapture`, but a wedged PipeWire/PulseAudio process cannot stall the
 /// daemon: the command is killed once `timeout_ms` elapses. A non-positive
 /// timeout waits forever.
 pub fn runCaptureTimeout(ctx: *Ctx, argv: []const []const u8, timeout_ms: i64) !RunResult {
+    return runCaptureTimeoutEnv(ctx, argv, timeout_ms, null);
+}
+
+fn runCaptureTimeoutEnv(
+    ctx: *Ctx,
+    argv: []const []const u8,
+    timeout_ms: i64,
+    env: ?*const std.process.Environ.Map,
+) !RunResult {
     const timeout: std.Io.Timeout = if (timeout_ms > 0)
         .{ .duration = .{
             .raw = std.Io.Duration.fromMilliseconds(timeout_ms),
@@ -107,6 +121,7 @@ pub fn runCaptureTimeout(ctx: *Ctx, argv: []const []const u8, timeout_ms: i64) !
         .none;
     const r = std.process.run(ctx.alloc, ctx.io, .{
         .argv = argv,
+        .environ_map = env,
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
         .timeout = timeout,
@@ -115,6 +130,20 @@ pub fn runCaptureTimeout(ctx: *Ctx, argv: []const []const u8, timeout_ms: i64) !
         return error.ChildFailed;
     };
     return .{ .term = r.term, .stdout = r.stdout, .stderr = r.stderr };
+}
+
+/// Clones the process environment with `LC_ALL=C` and `LANGUAGE` removed so
+/// `wpctl` and `pactl` emit untranslated output and `.` decimal separators
+/// regardless of the user's locale. Returns `null` when `ctx.env` is null
+/// (unit tests), letting the child inherit the process environment unchanged.
+/// The caller owns the returned map and must call `deinit`.
+pub fn cLocaleEnv(ctx: *Ctx, alloc: std.mem.Allocator) !?std.process.Environ.Map {
+    const base = ctx.env orelse return null;
+    var map = try base.clone(alloc);
+    errdefer map.deinit();
+    try map.put("LC_ALL", "C");
+    _ = map.swapRemove("LANGUAGE");
+    return map;
 }
 
 /// Returns the joined `dir/name` path for the first absolute `$PATH` entry
@@ -222,6 +251,36 @@ test "runCapture captures stdout and reports spawn failure" {
     try std.testing.expectEqualStrings("hello", std.mem.trim(u8, r.stdout, "\n"));
 
     try std.testing.expectError(error.ChildFailed, runCapture(&ctx, &.{"/definitely-not-a-binary-rksync"}));
+}
+
+test "cLocaleEnv forces LC_ALL=C and drops LANGUAGE without losing the rest" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("LANG", "de_DE.UTF-8");
+    try env.put("LC_ALL", "de_DE.UTF-8");
+    try env.put("LANGUAGE", "de");
+    try env.put("XDG_RUNTIME_DIR", "/run/user/1000");
+
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [64]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    var ctx = testCtx(&out_w, &err_w, alloc);
+    ctx.env = &env;
+
+    var c_env = (try cLocaleEnv(&ctx, alloc)).?;
+    defer c_env.deinit();
+    try std.testing.expectEqualStrings("C", c_env.get("LC_ALL").?);
+    try std.testing.expect(c_env.get("LANGUAGE") == null);
+    try std.testing.expectEqualStrings("/run/user/1000", c_env.get("XDG_RUNTIME_DIR").?);
+    // The original environment is untouched.
+    try std.testing.expectEqualStrings("de_DE.UTF-8", env.get("LC_ALL").?);
+    try std.testing.expectEqualStrings("de", env.get("LANGUAGE").?);
+
+    // Without an environment map the helper declines rather than dropping PATH.
+    ctx.env = null;
+    try std.testing.expect((try cLocaleEnv(&ctx, alloc)) == null);
 }
 
 test "runCaptureTimeout kills a wedged child instead of blocking the daemon" {

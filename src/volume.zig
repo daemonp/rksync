@@ -20,11 +20,9 @@ fn clampPercent(v: f64) ?u8 {
 pub fn parseWpctl(s: []const u8) ?u8 {
     const marker = "Volume:";
     const start = std.mem.indexOf(u8, s, marker) orelse return null;
-    var rest = std.mem.trim(u8, s[start + marker.len ..], " \t\r\n");
-    if (std.mem.indexOfScalar(u8, rest, ' ')) |sp| rest = rest[0..sp];
-    if (std.mem.indexOfScalar(u8, rest, '[')) |br| rest = rest[0..br];
-    rest = std.mem.trim(u8, rest, " \t\r\n");
-    const v = std.fmt.parseFloat(f64, rest) catch return null;
+    const after = std.mem.trimStart(u8, s[start + marker.len ..], " \t\r\n");
+    const end = std.mem.indexOfAny(u8, after, " \t\r\n[") orelse after.len;
+    const v = std.fmt.parseFloat(f64, after[0..end]) catch return null;
     return clampPercent(v * 100.0);
 }
 
@@ -56,7 +54,11 @@ pub fn parsePactl(s: []const u8) ?u8 {
 /// Tries wpctl (PipeWire) then pactl (PulseAudio). Never errors; `null` means
 /// "unknown", so the caller reuses its last known value or skips the push.
 pub fn read(ctx: *util.Ctx) ?u8 {
-    if (util.runCapture(ctx, &.{ "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@" })) |r| {
+    var env = util.cLocaleEnv(ctx, ctx.alloc) catch null;
+    defer if (env) |*m| m.deinit();
+    const env_ptr: ?*const std.process.Environ.Map = if (env) |*m| m else null;
+
+    if (util.runCaptureEnv(ctx, &.{ "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@" }, env_ptr)) |r| {
         defer ctx.alloc.free(r.stdout);
         defer ctx.alloc.free(r.stderr);
         if (r.term.success()) {
@@ -64,7 +66,7 @@ pub fn read(ctx: *util.Ctx) ?u8 {
         }
     } else |_| {}
 
-    if (util.runCapture(ctx, &.{ "pactl", "get-sink-volume", "@DEFAULT_SINK@" })) |r| {
+    if (util.runCaptureEnv(ctx, &.{ "pactl", "get-sink-volume", "@DEFAULT_SINK@" }, env_ptr)) |r| {
         defer ctx.alloc.free(r.stdout);
         defer ctx.alloc.free(r.stderr);
         if (r.term.success()) {
@@ -79,6 +81,8 @@ pub fn read(ctx: *util.Ctx) ?u8 {
 test "wpctl formats" {
     try std.testing.expectEqual(@as(?u8, 46), parseWpctl("Volume: 0.46\n"));
     try std.testing.expectEqual(@as(?u8, 46), parseWpctl("Volume: 0.46 [MUTED]\n"));
+    try std.testing.expectEqual(@as(?u8, 46), parseWpctl("Volume: 0.46\t[MUTED]\n"));
+    try std.testing.expectEqual(@as(?u8, 46), parseWpctl("Volume: 0.46\nextra line\n"));
     try std.testing.expectEqual(@as(?u8, 100), parseWpctl("Volume: 1.00\n"));
     try std.testing.expectEqual(@as(?u8, 100), parseWpctl("Volume: 1.37\n"));
     try std.testing.expectEqual(@as(?u8, 0), parseWpctl("Volume: 0.00\n"));

@@ -598,6 +598,7 @@ Unless `--no-systemd`, write mode `0644`
 ```ini
 [Unit]
 Description=Sync clock and volume to the RK-S98 keyboard LCD
+After=pipewire-pulse.service pulseaudio.service
 
 [Service]
 Type=simple

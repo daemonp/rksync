@@ -77,6 +77,7 @@ pub fn ruleText(alloc: std.mem.Allocator, group: ?[]const u8, uaccess: bool) ![]
 pub fn serviceUnit() []const u8 {
     return "[Unit]\n" ++
         "Description=Sync clock and volume to the RK-S98 keyboard LCD\n" ++
+        "After=pipewire-pulse.service pulseaudio.service\n" ++
         "\n" ++
         "[Service]\n" ++
         "Type=simple\n" ++
@@ -189,12 +190,11 @@ fn privilegedPhase(ctx: *util.Ctx, opts: cli.InstallOpts) !void {
         try ctx.warn("--udev-phase requires root", .{});
         return error.PermissionDenied;
     }
-    if (opts.group) |g| if (!validGroup(g)) {
-        try ctx.warn("invalid group name `{s}`", .{g});
-        return error.Usage;
-    };
     if (opts.remove) {
-        _ = std.Io.Dir.cwd().deleteFile(ctx.io, rulePath) catch {};
+        std.Io.Dir.cwd().deleteFile(ctx.io, rulePath) catch |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        };
         try udevReload(ctx);
         return;
     }
@@ -305,10 +305,10 @@ fn printManual(ctx: *util.Ctx, group: ?[]const u8, uaccess: bool, remove: bool) 
             \\
             \\  {s}
             \\
-            \\then run:
+            \\then run (as root):
             \\
-            \\  sudo udevadm control --reload-rules
-            \\  sudo udevadm trigger --subsystem-match=hidraw
+            \\  udevadm control --reload-rules
+            \\  udevadm trigger --subsystem-match=hidraw
             \\
         , .{rulePath});
         return;
@@ -327,10 +327,10 @@ fn printManual(ctx: *util.Ctx, group: ?[]const u8, uaccess: bool, remove: bool) 
         \\
         \\{s}
         \\
-        \\then run:
+        \\then run (as root):
         \\
-        \\  sudo udevadm control --reload-rules
-        \\  sudo udevadm trigger --subsystem-match=hidraw
+        \\  udevadm control --reload-rules
+        \\  udevadm trigger --subsystem-match=hidraw
         \\
     , .{ rulePath, text });
 }
@@ -360,7 +360,6 @@ pub fn install(ctx: *util.Ctx, opts: cli.InstallOpts) !void {
         try ctx.warn("--remove is only valid with --udev-phase", .{});
         return error.Usage;
     }
-    if (opts.udev_phase) return privilegedPhase(ctx, opts);
     if (opts.group) |g| if (!validGroup(g)) {
         try ctx.warn("invalid group name `{s}`", .{g});
         return error.Usage;
@@ -369,10 +368,15 @@ pub fn install(ctx: *util.Ctx, opts: cli.InstallOpts) !void {
         try ctx.warn("--group and --uaccess are mutually exclusive", .{});
         return error.Usage;
     }
+    if (opts.udev_phase) return privilegedPhase(ctx, opts);
 
     const home = opts.home orelse (ctx.getenv("HOME") orelse {
         return ctx.fail("HOME is not set", .{});
     });
+    if (!std.fs.path.isAbsolute(home)) {
+        try ctx.warn("home must be an absolute path: {s}", .{home});
+        return error.Usage;
+    }
 
     var eff = opts;
     if (std.os.linux.geteuid() == 0 and !eff.no_udev and !eff.remove and
@@ -424,28 +428,38 @@ pub fn install(ctx: *util.Ctx, opts: cli.InstallOpts) !void {
 }
 
 pub fn uninstall(ctx: *util.Ctx, opts: cli.UninstallOpts) !void {
-    _ = opts;
-
     // As root, `systemctl --user` talks to root's user manager (or none), not
     // the invoking user's. Remove the system-wide rule and tell the user how
     // to remove their own service.
     if (std.os.linux.geteuid() == 0) {
-        _ = std.Io.Dir.cwd().deleteFile(ctx.io, rulePath) catch {};
+        std.Io.Dir.cwd().deleteFile(ctx.io, rulePath) catch |e| switch (e) {
+            error.FileNotFound => {},
+            else => return e,
+        };
         try udevReload(ctx);
         const who = ctx.getenv("SUDO_USER") orelse "your user";
         try ctx.say("rksync: removed the udev rule; run `rksync uninstall` as {s} (without sudo) to stop and remove the user service\n", .{who});
         return;
     }
 
-    const home = ctx.getenv("HOME") orelse return error.GeneralFailure;
+    const home = ctx.getenv("HOME") orelse return ctx.fail("HOME is not set", .{});
+    if (!std.fs.path.isAbsolute(home)) {
+        return ctx.fail("HOME must be an absolute path: {s}", .{home});
+    }
     // Removing files is still useful if the user manager is already gone.
-    runQuiet(ctx, &.{ "systemctl", "--user", "disable", "--now", "rksync.service" }) catch {};
+    runSilent(ctx, &.{ "systemctl", "--user", "disable", "--now", "rksync.service" });
     runSilent(ctx, &.{ "systemctl", "--user", "disable", "--now", "rksync.timer" });
-    _ = std.Io.Dir.cwd().deleteFile(ctx.io, try servicePath(ctx.alloc, home)) catch {};
-    _ = std.Io.Dir.cwd().deleteFile(ctx.io, try timerPath(ctx.alloc, home)) catch {};
-    runQuiet(ctx, &.{ "systemctl", "--user", "daemon-reload" }) catch {};
+    std.Io.Dir.cwd().deleteFile(ctx.io, try servicePath(ctx.alloc, home)) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
+    std.Io.Dir.cwd().deleteFile(ctx.io, try timerPath(ctx.alloc, home)) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
+    runSilent(ctx, &.{ "systemctl", "--user", "daemon-reload" });
 
-    try escalate(ctx, .{ .remove = true });
+    try escalate(ctx, .{ .remove = true, .verbose = opts.verbose });
     try ctx.say("rksync: uninstalled; ~/.local/bin/rksync was left in place\n", .{});
 }
 
@@ -493,6 +507,65 @@ test "printManual in remove mode says to delete the rule" {
     try std.testing.expect(std.mem.indexOf(u8, printed, "Delete this file as root") != null);
     try std.testing.expect(std.mem.indexOf(u8, printed, rulePath) != null);
     try std.testing.expect(std.mem.indexOf(u8, printed, "with these contents") == null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "sudo udevadm") == null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "udevadm control --reload-rules") != null);
+}
+
+test "printManual does not tell the user to run sudo udevadm" {
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [8192]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
+
+    try printManual(&ctx, "plugdev", false, false);
+    const printed = err_w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, printed, "could not find sudo or pkexec") != null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "sudo udevadm") == null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "then run (as root):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "udevadm control --reload-rules") != null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "udevadm trigger --subsystem-match=hidraw") != null);
+}
+
+test "install rejects a relative --home" {
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
+
+    try std.testing.expectError(error.Usage, install(&ctx, .{ .home = "relative/home", .no_systemd = true, .no_udev = true }));
+}
+
+test "install rejects --udev-phase with --group and --uaccess before checking root" {
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
+
+    try std.testing.expectError(error.Usage, install(&ctx, .{ .udev_phase = true, .group = "plugdev", .uaccess = true }));
+}
+
+test "uninstall rejects unset or relative HOME" {
+    if (std.os.linux.geteuid() == 0) return;
+    var out_buf: [64]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out_w = std.Io.Writer.fixed(&out_buf);
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
+
+    try std.testing.expectError(error.Reported, uninstall(&ctx, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "HOME is not set") != null);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "relative/home");
+    ctx.env = &env;
+    err_w.end = 0;
+
+    try std.testing.expectError(error.Reported, uninstall(&ctx, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, err_w.buffered(), "HOME must be an absolute path") != null);
 }
 
 test "runWith reports a failing child" {
@@ -519,6 +592,7 @@ test "service unit" {
     try std.testing.expectEqualStrings(
         "[Unit]\n" ++
             "Description=Sync clock and volume to the RK-S98 keyboard LCD\n" ++
+            "After=pipewire-pulse.service pulseaudio.service\n" ++
             "\n" ++
             "[Service]\n" ++
             "Type=simple\n" ++

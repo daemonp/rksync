@@ -53,8 +53,10 @@ pub fn setFeature(file: std.Io.File, bytes: []u8) !void {
 }
 
 pub fn remediation(ctx: *util.Ctx, path: []const u8) !void {
-    // `sudo rksync install` fails when rksync lives in ~/.local/bin and sudo's
-    // secure_path does not include it. Print the absolute path instead.
+    // `rksync install` self-escalates via sudo/pkexec, so invoke it directly
+    // rather than through sudo. Print the absolute path because ~/.local/bin
+    // may not be in $PATH, and because `sudo {s} sync` below needs it when
+    // sudo's secure_path omits ~/.local/bin.
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe = util.selfExe(ctx, &exe_buf) orelse "rksync";
     try ctx.err.print(
@@ -63,7 +65,7 @@ pub fn remediation(ctx: *util.Ctx, path: []const u8) !void {
         \\The kernel hidraw node is root-only. Grant your user access with a udev
         \\rule (recommended), then re-plug the keyboard:
         \\
-        \\  sudo {s} install
+        \\  {s} install
         \\
         \\That writes /etc/udev/rules.d/60-rk-s98.rules restricted to the RK-S98
         \\vendor HID interface. Wired nodes get write-only access because that
@@ -111,9 +113,18 @@ test "remediation names the failing path and the absolute install command" {
     const printed = err_w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, printed, "/dev/hidraw4: permission denied") != null);
     try std.testing.expect(std.mem.indexOf(u8, printed, "vendor HID interface") != null);
-    // The remediation must not rely on sudo finding `rksync` in secure_path.
-    try std.testing.expect(std.mem.indexOf(u8, printed, " install") != null);
-    try std.testing.expect(std.mem.indexOf(u8, printed, "\n  sudo /") != null);
+    // Install self-escalates, so it is invoked directly; the absolute path is
+    // still printed because ~/.local/bin may not be in $PATH.
+    try std.testing.expect(std.mem.indexOf(u8, printed, "\n  /") != null);
+    try std.testing.expect(std.mem.indexOf(u8, printed, "\n  sudo /") == null);
+    const install_start = std.mem.indexOf(u8, printed, "\n  /").?;
+    const install_line = printed[install_start + 1 ..];
+    const install_end = std.mem.indexOfScalar(u8, install_line, '\n') orelse install_line.len;
+    try std.testing.expect(std.mem.endsWith(u8, install_line[0..install_end], " install"));
+    // The one-off sync still runs through sudo, so it keeps the absolute path.
+    const sync_start = std.mem.indexOf(u8, printed, "  sudo /").?;
+    const sync_line = printed[sync_start..];
+    try std.testing.expect(std.mem.indexOf(u8, sync_line, " sync\n") != null);
 }
 
 test "open rejects a relative path instead of asserting" {

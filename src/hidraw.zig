@@ -9,11 +9,22 @@ pub const Error = error{
     IoctlFailed,
 };
 
+/// Probe with size 1 to pick up the arch-specific direction bits and field
+/// widths (`_IOC_SIZEBITS` is 13 and `_IOC_DIRBITS` is 3 on MIPS/PowerPC/SPARC).
+const ioc_probe: std.os.linux.IOCTL.Request = @bitCast(std.os.linux.IOCTL.IOWR('H', 0x06, [1]u8));
+const max_ioctl_size: usize = @intCast(std.math.maxInt(@TypeOf(ioc_probe.size)));
+
 /// Encodes the `HIDIOCSFEATURE(n)` request number. Mirrors the kernel's
-/// `_IOWR('H', 0x06, __u8[n])`: dir `_IOC_READ|_IOC_WRITE` = 3, size `n`,
-/// type `'H'`, nr `0x06`.
+/// `_IOWR('H', 0x06, __u8[n])`. Callers must keep `n <= max_ioctl_size`.
 pub fn hidIocSetFeature(n: u32) u32 {
-    return (3 << 30) | (n << 16) | (@as(u32, 'H') << 8) | 0x06;
+    std.debug.assert(n <= max_ioctl_size);
+    const request: std.os.linux.IOCTL.Request = .{
+        .nr = 0x06,
+        .io_type = 'H',
+        .size = @intCast(n),
+        .dir = ioc_probe.dir,
+    };
+    return @bitCast(request);
 }
 
 pub const OpenMode = enum { read_write, write_only, read_only };
@@ -38,6 +49,7 @@ pub fn open(ctx: *util.Ctx, path: []const u8, mode: OpenMode) !std.Io.File {
 /// `bytes` MUST be mutable: HIDIOCSFEATURE is `_IOC_WRITE|_IOC_READ` and the
 /// kernel may write the report back into the buffer.
 pub fn setFeature(file: std.Io.File, bytes: []u8) !void {
+    if (bytes.len == 0 or bytes.len > max_ioctl_size) return error.IoctlInvalidLength;
     const request = hidIocSetFeature(@intCast(bytes.len));
     while (true) {
         const rc = std.os.linux.ioctl(file.handle, request, @intFromPtr(bytes.ptr));
@@ -135,4 +147,15 @@ test "open rejects a relative path instead of asserting" {
     var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = std.testing.allocator, .out = &out_w, .err = &err_w };
 
     try std.testing.expectError(error.InvalidPath, open(&ctx, "hidraw4", .read_write));
+}
+
+test "setFeature rejects empty and oversized reports before the ioctl" {
+    const file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+
+    var report = std.mem.zeroes([64]u8);
+    try std.testing.expectError(error.IoctlInvalidLength, setFeature(file, report[0..0]));
+
+    var oversized: [max_ioctl_size + 1]u8 = undefined;
+    try std.testing.expectError(error.IoctlInvalidLength, setFeature(file, &oversized));
 }

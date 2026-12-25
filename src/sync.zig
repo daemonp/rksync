@@ -110,19 +110,30 @@ fn onceMode(
     now_ms: i64,
     skip_volume: ?u8,
 ) !bool {
-    // `--device hidraw4` is accepted, but openFileAbsolute asserts on a
-    // relative path; canonicalise it before it reaches the kernel.
-    const explicit_path: ?[]const u8 = if (opts.device) |p| try util.devicePath(ctx.alloc, p) else null;
+    // `--device` accepts an exact absolute path or a bare `hidrawN` name.
+    // Paths with a directory prefix (`/tmp/hidraw4`, `tmp/hidraw4`,
+    // `../hidraw4`) must never be stripped to their basename and redirected to
+    // `/dev/hidraw4`.
+    const raw_device = opts.device;
 
     var chosen: ?*const discover.Node = null;
     var nodes: []discover.Node = &.{};
 
-    if (explicit_path) |path| {
+    if (raw_device) |raw| {
         nodes = try discover.scan(ctx, dev_root, sys_root, .{ .warn_unknown_pid = print_hints });
-        for (nodes) |*n| {
-            if (std.mem.eql(u8, n.path, path) or std.mem.eql(u8, n.name, std.fs.path.basename(path))) {
-                chosen = n;
-                break;
+        if (std.fs.path.isAbsolute(raw)) {
+            for (nodes) |*n| {
+                if (std.mem.eql(u8, n.path, raw)) {
+                    chosen = n;
+                    break;
+                }
+            }
+        } else {
+            for (nodes) |*n| {
+                if (std.mem.eql(u8, n.name, raw)) {
+                    chosen = n;
+                    break;
+                }
             }
         }
         // `--legacy` relaxes the report-id choice, not discovery. Writing to a
@@ -130,7 +141,7 @@ fn onceMode(
         // is exactly how report 0 lands on a boot keyboard.
         if (chosen == null) {
             if (print_hints) {
-                try ctx.err.print("rksync: {s}: not a VID 258a hidraw node in the scan; refusing to write\n", .{path});
+                try ctx.err.print("rksync: {s}: not a VID 258a hidraw node in the scan; refusing to write\n", .{raw});
             }
             return error.NoDevice;
         }
@@ -165,35 +176,14 @@ fn onceMode(
 
     const is_dongle = discover.isDonglePid(n.pid);
 
-    // The 11-byte clock-only form was tested on hardware and it resets the
-    // LCD's volume to 0. It is therefore never a fallback: reuse the last
-    // known volume, or refuse to write rather than send a guessed value.
-    // Both transports share the policy, so resolve it before branching.
-    const vol = resolveVolume(ctx, opts, last_volume, now_ms);
-    if (vol == null and !opts.clock_only) {
-        if (print_hints) {
-            try ctx.err.print(
-                "rksync: cannot read the default sink volume; refusing to send a guessed value\n" ++
-                    "rksync: (the 11-byte --clock-only form resets the LCD volume to 0)\n",
-                .{},
-            );
-        }
-        return error.VolumeUnknown;
-    }
-    if (!opts.clock_only and skip_volume != null and vol != null and vol.? == skip_volume.?) {
-        try ctx.debug("volume unchanged ({d}%); skipping HID write", .{vol.?});
-        return false;
-    }
-
-    // A 2.4 GHz dongle is a different transport: report 19 output reports,
-    // never the 520-byte wired feature report.
-    if (is_dongle) {
-        try onceDongle(ctx, n, opts, node_path, print_hints, vol);
-        return !opts.dry_run;
-    }
-
+    // Validate the transport and its channel before touching the mixer. An
+    // unusable node (for example the boot interface) must fail with
+    // NoClockChannel or DongleUnsupported, not VolumeUnknown or a spawned
+    // wpctl/pactl.
     var report_id: u8 = protocol.REPORT_ID_VENDOR;
-    if (opts.legacy) {
+    if (is_dongle) {
+        try validateDongle(ctx, n, node_path, print_hints);
+    } else if (opts.legacy) {
         report_id = protocol.REPORT_ID_LEGACY;
         // Relaxing the 519-byte requirement must not turn the boot keyboard
         // into a target. Require at least one vendor collection on the node.
@@ -221,6 +211,33 @@ fn onceMode(
             return error.NoClockChannel;
         };
         report_id = c.report_id;
+    }
+
+    // The 11-byte clock-only form was tested on hardware and it resets the
+    // LCD's volume to 0. It is therefore never a fallback: reuse the last
+    // known volume, or refuse to write rather than send a guessed value.
+    // Both transports share the policy, so resolve it before branching.
+    const vol = resolveVolume(ctx, opts, last_volume, now_ms);
+    if (vol == null and !opts.clock_only) {
+        if (print_hints) {
+            try ctx.err.print(
+                "rksync: cannot read the default sink volume; refusing to send a guessed value\n" ++
+                    "rksync: (the 11-byte --clock-only form resets the LCD volume to 0)\n",
+                .{},
+            );
+        }
+        return error.VolumeUnknown;
+    }
+    if (!opts.clock_only and skip_volume != null and vol != null and vol.? == skip_volume.?) {
+        try ctx.debug("volume unchanged ({d}%); skipping HID write", .{vol.?});
+        return false;
+    }
+
+    // A 2.4 GHz dongle is a different transport: report 19 output reports,
+    // never the 520-byte wired feature report.
+    if (is_dongle) {
+        try onceDongle(ctx, opts, node_path, print_hints, vol);
+        return !opts.dry_run;
     }
     const transfer_len = protocol.TRANSFER_SMALL;
 
@@ -289,15 +306,14 @@ fn onceMode(
     return true;
 }
 
-/// 2.4 GHz dongle path. The payload is the same 14-byte status/clock block the
-/// wired frame carries; `CDev3632` chunks it into report-19 output reports.
-fn onceDongle(
+/// Validates that a dongle node has a report-19 output channel big enough for
+/// the status/clock payload. Kept separate so `onceMode` can reject an
+/// unusable dongle node before spawning a volume mixer.
+fn validateDongle(
     ctx: *util.Ctx,
     n: *const discover.Node,
-    opts: cli.SyncOpts,
     node_path: []const u8,
     print_hints: bool,
-    vol: ?u8,
 ) !void {
     const channel = n.dongle orelse {
         if (print_hints) {
@@ -316,7 +332,17 @@ fn onceDongle(
         }
         return error.DongleUnsupported;
     }
+}
 
+/// 2.4 GHz dongle path. The payload is the same 14-byte status/clock block the
+/// wired frame carries; `CDev3632` chunks it into report-19 output reports.
+fn onceDongle(
+    ctx: *util.Ctx,
+    opts: cli.SyncOpts,
+    node_path: []const u8,
+    print_hints: bool,
+    vol: ?u8,
+) !void {
     const now = try clock.now(ctx);
     const p = params(vol orelse 0, now.local);
     const full = protocol.encodePayload(p);
@@ -593,4 +619,97 @@ test "--legacy prefers the vendor interface and refuses a boot-only node" {
         .legacy = true,
         .device = "hidraw2",
     }));
+}
+
+test "an unusable wired or dongle node is rejected before volume is resolved" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dev");
+    try tmp.dir.createDirPath(std.testing.io, "sys/hidraw2/device");
+    try tmp.dir.createDirPath(std.testing.io, "sys/hidraw3/device");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dev/hidraw2", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dev/hidraw3", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sys/hidraw2/device/uevent",
+        .data = "HID_ID=0003:0000258A:000001AF\nHID_NAME=Keyboard\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sys/hidraw2/device/report_descriptor", .data = @embedFile("fixtures/s98-novendor.bin") });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sys/hidraw3/device/uevent",
+        .data = "HID_ID=0003:0000258A:00000150\nHID_NAME=SINO WEALTH Dongle\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sys/hidraw3/device/report_descriptor", .data = @embedFile("fixtures/s98-novendor.bin") });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev = try std.fs.path.join(a, &.{ ".zig-cache/tmp", &tmp.sub_path, "dev" });
+    const sys = try std.fs.path.join(a, &.{ ".zig-cache/tmp", &tmp.sub_path, "sys" });
+
+    // Empty environment (no PATH): guarantees volume.read() cannot find wpctl
+    // or pactl even on a host with working audio, so calling resolveVolume()
+    // before channel validation would deterministically fail with VolumeUnknown.
+    var empty_env = std.process.Environ.Map.init(a);
+    var out_buf: [512]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = a, .env = &empty_env, .out = &ow, .err = &ew };
+
+    try std.testing.expectError(error.NoClockChannel, onceFrom(&ctx, dev, sys, .{
+        .dry_run = true,
+        .device = "hidraw2",
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "no 519-byte clock feature report") != null);
+
+    ew.end = 0;
+    try std.testing.expectError(error.Reported, onceFrom(&ctx, dev, sys, .{
+        .dry_run = true,
+        .device = "hidraw3",
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "no report-19 output channel") != null);
+}
+
+test "--device matches only an exact absolute path or bare node name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dev");
+    try tmp.dir.createDirPath(std.testing.io, "sys/hidraw4/device");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dev/hidraw4", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "sys/hidraw4/device/uevent",
+        .data = "HID_ID=0003:0000258A:000001AF\nHID_NAME=Keyboard\n",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sys/hidraw4/device/report_descriptor", .data = @embedFile("fixtures/s98-vendor.bin") });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try std.process.currentPathAlloc(std.testing.io, a);
+    const dev = try std.fs.path.join(a, &.{ cwd, ".zig-cache/tmp", &tmp.sub_path, "dev" });
+    const sys = try std.fs.path.join(a, &.{ cwd, ".zig-cache/tmp", &tmp.sub_path, "sys" });
+    const exact = try std.fs.path.join(a, &.{ dev, "hidraw4" });
+    try std.testing.expect(std.fs.path.isAbsolute(exact));
+
+    var out_buf: [16384]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
+    var ctx: util.Ctx = .{ .io = std.testing.io, .alloc = a, .env = null, .out = &ow, .err = &ew };
+
+    // Paths in another directory (absolute or relative) must not be stripped
+    // to their basename and redirected to the scanned node.
+    for ([_][]const u8{ "/tmp/hidraw4", "tmp/hidraw4", "../hidraw4" }) |bad| {
+        try std.testing.expectError(error.NoDevice, onceFrom(&ctx, dev, sys, .{
+            .dry_run = true,
+            .volume = 42,
+            .device = bad,
+        }));
+    }
+
+    // A bare name and the exact absolute scanned path both match.
+    try onceFrom(&ctx, dev, sys, .{ .dry_run = true, .volume = 42, .device = "hidraw4" });
+    try onceFrom(&ctx, dev, sys, .{ .dry_run = true, .volume = 42, .device = exact });
+    const printed = ow.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, printed, "report id 9, 520 bytes") != null);
 }

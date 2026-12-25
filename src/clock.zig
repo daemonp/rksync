@@ -19,7 +19,7 @@ pub fn fromUnix(unix_secs: i64, offset_seconds: i32) LocalTime {
     // produce a real date instead of saturating at the epoch.
     const min_unix: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
     const max_unix: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
-    const shifted = std.math.clamp(unix_secs + @as(i64, offset_seconds), min_unix, max_unix);
+    const shifted = std.math.clamp(unix_secs +| @as(i64, offset_seconds), min_unix, max_unix);
 
     const days = @divFloor(shifted, std.time.epoch.secs_per_day);
     const day_secs: u17 = @intCast(@mod(shifted, std.time.epoch.secs_per_day));
@@ -162,6 +162,18 @@ test "month is one-based and local offset applies" {
 test "negative offset near the epoch clamps instead of underflowing" {
     const t = fromUnix(0, -18000);
     try std.testing.expectEqual(@as(u16, 1969), t.year);
+}
+
+test "extreme timestamps saturate instead of overflowing" {
+    const low = fromUnix(std.math.minInt(i64), -18000);
+    try std.testing.expectEqual(@as(u16, 1), low.year);
+    try std.testing.expectEqual(@as(u8, 1), low.month);
+    try std.testing.expectEqual(@as(u8, 1), low.day);
+
+    const high = fromUnix(std.math.maxInt(i64), 18000);
+    try std.testing.expectEqual(@as(u16, 9999), high.year);
+    try std.testing.expectEqual(@as(u8, 12), high.month);
+    try std.testing.expectEqual(@as(u8, 31), high.day);
 }
 
 test "now resolves the host zone and stays self-consistent" {

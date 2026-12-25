@@ -258,8 +258,10 @@ least one vendor usage page (`>= 0xFF00`), so a boot keyboard cannot receive a
 report-0 frame. A `--device` path that is not in the scan is `NoDevice`, not a
 "force report 0" target.
 
-**`--device`** selects a scanned node by path or basename; the scanned
-`/dev/hidrawN` path is then used for the open, not the caller's string.
+**`--device`** selects a scanned node by exact absolute path or bare `hidrawN`
+name (paths with another directory prefix such as `/tmp/hidraw4` or
+`tmp/hidraw4` are rejected); the scanned `/dev/hidrawN` path is then used for
+the open, not the caller's string.
 
 ### 4.2 2.4 GHz dongle — driven over report 19
 
@@ -445,8 +447,8 @@ rksync help [subcommand]
   Exactly 16 bytes per line, lowercase hex, two digits, two spaces after the offset,
   ASCII gutter between `|` characters, non-printable bytes as `.`.
 - `--verbose` writes discovery/selection/event detail to **stderr**, never stdout.
-- `--device PATH` selects a node by path or basename from the scan. A bare
-  `hidrawN` is rooted at `/dev` (never passed to `openFileAbsolute` unrooted).
+- `--device PATH` selects a scanned node by exact absolute path or bare
+  `hidrawN` name (a path in another directory is never stripped to its basename).
   A path that is not a scanned VID 258a node is a failure, even with
   `--legacy`; it is never a guessed report-0 target.
 - `--allow-unknown` opts into writing a VID 258a PID outside the S98 family.
@@ -777,7 +779,7 @@ One responsibility per file; `main.zig` dispatches only.
 |---|---|
 | `src/main.zig` | `pub fn main(init: std.process.Init) u8`; dispatch, exit codes, help/version |
 | `src/cli.zig` | pure argument parsing → tagged union; no I/O |
-| `src/util.zig` | app error set, `Ctx` (io/alloc/gpa/out/err/verbose), `runCapture`, `findOnPath`, `devicePath` |
+| `src/util.zig` | `Ctx` (io/alloc/gpa/out/err/verbose), exit codes, `runCapture`/`cLocaleEnv`, `findOnPath` |
 | `src/descriptor.zig` | HID report descriptor parser, Feature and Output channel tables, selection predicates |
 | `src/protocol.zig` | `SysParam`, payload, wired transfer buffer, dongle packet builder, hex dump |
 | `src/clock.zig` | epoch → civil, weekday encoding, local-time orchestration |
